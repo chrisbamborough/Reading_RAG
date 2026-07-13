@@ -1,0 +1,29 @@
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.5-pg18-trixie
+    environment:
+      POSTGRES_DB: journal
+      POSTGRES_USER: journal
+      POSTGRES_PASSWORD: journal
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+
+  app:
+    build: ./app
+    environment:
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+      DATABASE_URL: postgresql://journal:journal@postgres:5432/journal
+      JOURNAL_DIR: /vault/JOURNAL
+      LLM_MODEL: gemma4:latest
+    depends_on:
+      - postgres
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./app:/app
+      - "/Users/smthspce/Library/Mobile Documents/iCloud~md~obsidian/Documents/2026 Vault:/vault"
+
+volumes:
+  pgdata:
