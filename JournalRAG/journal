@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""Small, dependency-free launcher for the everyday JournalRAG workflow."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+
+PROJECT_DIR = Path(__file__).resolve().parent
+BASE_URL = os.getenv("JOURNALRAG_URL", "http://localhost:8000").rstrip("/")
+
+
+def compose(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            ["docker", "compose", *args],
+            cwd=PROJECT_DIR,
+            check=check,
+            text=True,
+        )
+    except FileNotFoundError:
+        fail("Docker was not found. Install or start Docker Desktop, then try again.")
+    except subprocess.CalledProcessError as exc:
+        fail(f"Docker Compose failed (exit code {exc.returncode}).")
+
+
+def docker_is_ready() -> bool:
+    try:
+        result = subprocess.run(
+            ["docker", "info"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return result.returncode == 0
+    except FileNotFoundError:
+        fail("Docker was not found. Install Docker Desktop, then try again.")
+
+
+def ensure_docker() -> None:
+    if docker_is_ready():
+        return
+    if platform.system() != "Darwin":
+        fail("Docker is not running. Start Docker, then try again.")
+
+    print("Docker Desktop is not running; opening it now…")
+    result = subprocess.run(
+        ["open", "-a", "Docker"],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if result.returncode != 0:
+        fail("Docker Desktop could not be opened. Check that it is installed.")
+
+    print("Waiting for Docker Desktop to become ready…")
+    for _ in range(90):
+        if docker_is_ready():
+            print("Docker Desktop is ready.")
+            return
+        time.sleep(1)
+    fail("Docker Desktop did not become ready within 90 seconds.")
+
+
+def request(path: str, payload: dict[str, object] | None = None) -> dict[str, object]:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(
+        f"{BASE_URL}{path}",
+        data=data,
+        headers={"Content-Type": "application/json"} if data else {},
+        method="POST" if data is not None else "GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=300) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        fail(f"JournalRAG returned HTTP {exc.code}: {detail}")
+    except urllib.error.URLError:
+        fail("JournalRAG is not running. Choose 'Start JournalRAG' first.")
+
+
+def is_healthy() -> bool:
+    try:
+        with urllib.request.urlopen(f"{BASE_URL}/health", timeout=2) as response:
+            return json.loads(response.read().decode("utf-8")).get("ok") is True
+    except (OSError, urllib.error.URLError, json.JSONDecodeError):
+        return False
+
+
+def fail(message: str) -> None:
+    print(f"\nError: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def start() -> None:
+    ensure_docker()
+    print("Starting JournalRAG…")
+    compose("up", "--build", "--detach")
+    for _ in range(30):
+        if is_healthy():
+            print("JournalRAG is ready.")
+            return
+        time.sleep(1)
+    fail("The app did not become ready. Run './journal logs' to inspect it.")
+
+
+def refresh() -> None:
+    print("Refreshing the searchable journal index…")
+    result = request("/ingest", {})
+    print(
+        f"Done: {result.get('files_seen', 0)} Markdown files read, "
+        f"{result.get('chunks_indexed', 0)} chunks indexed."
+    )
+
+
+def write(
+    query: str | None,
+    top_k: int,
+    show_context: bool,
+    title: str | None = None,
+) -> None:
+    if not query:
+        query = input("\nWhat would you like to write or reflect on?\n> ").strip()
+    if not query:
+        fail("Please enter a writing prompt.")
+
+    print("\nFinding relevant notes and drafting…")
+    result = request("/draft", {"query": query, "top_k": top_k, "title": title})
+
+    if show_context:
+        print("\n--- Retrieved journal context ---")
+        for number, chunk in enumerate(result.get("context", []), start=1):
+            print(f"\n[{number}] {chunk}")
+
+    print("\n--- Draft ---\n")
+    print(result.get("draft", ""))
+    output_file = str(result.get("output_file", "JOURNAL OUTPUT"))
+    if output_file.startswith("/output/"):
+        output_file = f"JOURNAL OUTPUT/{output_file.removeprefix('/output/')}"
+    print(f"\nSaved to Obsidian: {output_file}")
+
+
+def writing_menu() -> None:
+    weekly_scope = (
+        "Prioritize journal entries from the last seven days when their dates are "
+        "available. Be transparent if the retrieved notes do not establish a complete week. "
+    )
+    prompts = {
+        "1": (
+            "Summary of the week",
+            weekly_scope
+            + "Summarize the week. Cover the main events, recurring themes, progress, "
+            "challenges, and lessons learned. Use clear section headings.",
+            10,
+        ),
+        "2": (
+            "Detect key ideas and opportunities",
+            weekly_scope
+            + "Identify the strongest ideas and opportunities in my notes. Separate ideas, "
+            "possible opportunities, and practical next actions. Explain which journal "
+            "observations support each one.",
+            10,
+        ),
+        "3": (
+            "Create a 500-word website overview",
+            weekly_scope
+            + "Write an approximately 500-word overview of my week for my website. Make it "
+            "reflective, coherent, and suitable for a public audience. Protect private or "
+            "identifying details and do not invent events.",
+            12,
+        ),
+        "4": (
+            "Find recurring themes and patterns",
+            "Find recurring themes, patterns, and changes in perspective across the retrieved "
+            "journal entries. Support each observation with details from the notes.",
+            10,
+        ),
+        "5": (
+            "Surface unfinished thoughts",
+            "Find promising but unfinished thoughts, open questions, and ideas worth revisiting. "
+            "For each one, suggest a useful next question or small next step.",
+            10,
+        ),
+        "6": (
+            "Suggest article ideas",
+            "Turn my journal material into five potential article ideas. For each, provide a "
+            "working title, central argument, relevant journal theme, and a short outline.",
+            12,
+        ),
+        "7": (
+            "Plan the coming week",
+            weekly_scope
+            + "Based on commitments, unfinished work, concerns, and priorities in my notes, "
+            "suggest a realistic plan for the coming week. Clearly distinguish journal evidence "
+            "from your suggestions.",
+            10,
+        ),
+    }
+
+    while True:
+        print("\nWrite from my journal")
+        for key, (label, _, _) in prompts.items():
+            print(f"  {key}. {label}")
+        print("  8. Enter my own prompt")
+        print("  b. Back to main menu")
+        try:
+            choice = input("\nChoose a prompt: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        if choice in {"b", "back", "q", "quit"}:
+            return
+        if choice == "8":
+            write(None, 5, False, "Custom JournalRAG Draft")
+            return
+        selected = prompts.get(choice)
+        if not selected:
+            print("\nThat is not a prompt option. Please try again.")
+            continue
+        title, prompt, top_k = selected
+        write(prompt, top_k, False, title)
+        return
+
+
+def status() -> None:
+    compose("ps")
+    print(f"App health: {'ready' if is_healthy() else 'not ready'}")
+
+
+def menu() -> None:
+    actions = {
+        "1": ("Start JournalRAG", start),
+        "2": ("Refresh journal index", refresh),
+        "3": ("Write from my journal", writing_menu),
+        "4": ("Check status", status),
+        "5": ("Stop JournalRAG", lambda: compose("down")),
+    }
+    while True:
+        print("\nJournalRAG")
+        for key, (label, _) in actions.items():
+            print(f"  {key}. {label}")
+        print("  q. Quit")
+        try:
+            choice = input("\nChoose an action: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        if choice in {"q", "quit", "exit"}:
+            return
+        action = actions.get(choice)
+        if not action:
+            print("\nThat is not a menu option. Please try again.")
+            continue
+        action[1]()
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Use JournalRAG without remembering Docker or curl commands."
+    )
+    subparsers = parser.add_subparsers(dest="command")
+    subparsers.add_parser("start", help="start the database and app")
+    subparsers.add_parser("refresh", aliases=["index"], help="refresh the journal index")
+
+    write_parser = subparsers.add_parser("write", aliases=["draft"], help="draft from the journal")
+    write_parser.add_argument("prompt", nargs="?", help="writing prompt; omit to be asked")
+    write_parser.add_argument("--top-k", type=int, default=5, help="number of journal chunks to use")
+    write_parser.add_argument("--show-context", action="store_true", help="print retrieved notes before the draft")
+
+    subparsers.add_parser("status", help="show service status")
+    subparsers.add_parser("stop", help="stop JournalRAG")
+    subparsers.add_parser("logs", help="follow service logs")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    if args.command is None:
+        menu()
+    elif args.command == "start":
+        start()
+    elif args.command in {"refresh", "index"}:
+        refresh()
+    elif args.command in {"write", "draft"}:
+        write(args.prompt, args.top_k, args.show_context)
+    elif args.command == "status":
+        status()
+    elif args.command == "stop":
+        compose("down")
+    elif args.command == "logs":
+        compose("logs", "--follow", check=False)
+
+
+if __name__ == "__main__":
+    main()

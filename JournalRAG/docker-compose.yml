@@ -16,6 +16,8 @@ services:
       OLLAMA_BASE_URL: http://host.docker.internal:11434
       DATABASE_URL: postgresql://journal:journal@postgres:5432/journal
       JOURNAL_DIR: /vault/JOURNAL
+      VAULT_DIR: /vault
+      JOURNAL_OUTPUT_DIR: /output
       LLM_MODEL: gemma4:latest
     depends_on:
       - postgres
@@ -23,7 +25,8 @@ services:
       - "8000:8000"
     volumes:
       - ./app:/app
-      - "/Users/smthspce/Library/Mobile Documents/iCloud~md~obsidian/Documents/2026 Vault:/vault"
+      - "/Users/smthspce/Library/Mobile Documents/iCloud~md~obsidian/Documents/2026 Vault:/vault:ro"
+      - "${JOURNAL_OUTPUT_PATH:-/Users/smthspce/Library/Mobile Documents/iCloud~md~obsidian/Documents/2026 Vault/JOURNAL OUTPUT}:/output"
 
 volumes:
   pgdata:

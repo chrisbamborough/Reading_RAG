@@ -85,6 +85,72 @@ That means the app expects your journal Markdown files to live at:
 
 If your Obsidian folder has a different path or folder name, update `JournalRAG/docker-compose.yml` before running the system.
 
+## Quick Workflow (Recommended)
+
+You only need to remember one command:
+
+```bash
+cd JournalRAG
+./journal
+```
+
+This opens a menu for the normal workflow:
+
+1. **Start JournalRAG** once at the beginning of a session. On macOS, the
+   launcher also opens Docker Desktop when it is not already running and waits
+   for it to become ready.
+2. **Refresh journal index** after adding or changing notes in Obsidian.
+3. **Write from my journal** and enter a focused reflection or drafting prompt.
+4. **Stop JournalRAG** when you are finished.
+
+The menu stays open after each action, so you can start, refresh, and write in
+one session. Choose `q` only when you want to leave the launcher; JournalRAG
+continues running unless you select **Stop JournalRAG** first.
+
+The writing menu includes ready-made prompts for a weekly summary, ideas and
+opportunities, a 500-word website overview, recurring patterns, unfinished
+thoughts, article ideas, and planning the coming week. You can also enter your
+own prompt at any time.
+
+## Journal Output in Obsidian
+
+Every generated draft is saved as a new Markdown file in:
+
+```text
+2026 Vault/JOURNAL OUTPUT
+```
+
+Create this folder in Obsidian before writing your first draft. JournalRAG has
+write access only to this output location; the rest of the vault remains mounted
+read-only. Generated notes are never included in journal ingestion and existing
+files are never overwritten.
+
+Each draft contains YAML front matter and a **Related journal entries** section
+with Obsidian `[[wikilinks]]` to the notes used as context. To use another output
+folder, set `JOURNAL_OUTPUT_PATH` before starting JournalRAG. For example:
+
+```bash
+export JOURNAL_OUTPUT_PATH="/absolute/path/to/JOURNAL OUTPUT"
+./journal start
+```
+
+The launcher checks for common errors and prints readable results, so you do not
+need to remember Docker or `curl` syntax. It never modifies journal entries; the
+vault is mounted read-only, with a separate writable mount limited to the
+configured `JOURNAL OUTPUT` folder.
+
+If you later prefer short direct commands, the same launcher supports:
+
+```bash
+./journal start
+./journal refresh
+./journal write
+./journal stop
+```
+
+Use `./journal --help` to see the optional commands. The original Docker and API
+commands below remain useful for troubleshooting and automation.
+
 ## Run The System
 
 From the repository root:

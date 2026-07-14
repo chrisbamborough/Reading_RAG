@@ -1,9 +1,11 @@
 import os
 import glob
 import hashlib
+import re
 from pathlib import Path
 from typing import List
 import time
+from datetime import datetime
 
 import httpx
 import psycopg
@@ -11,12 +13,13 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 from pgvector.psycopg import register_vector
-from pgvector import Vector
 
 LLM_MODEL = os.getenv("LLM_MODEL", "gemma4:latest")
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://ollama:11434")
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://journal:journal@postgres:5432/journal")
 JOURNAL_DIR = os.getenv("JOURNAL_DIR", "/journal")
+VAULT_DIR = os.getenv("VAULT_DIR", "/vault")
+JOURNAL_OUTPUT_DIR = os.getenv("JOURNAL_OUTPUT_DIR", "/output")
 EMBED_MODEL = os.getenv("EMBED_MODEL", "nomic-embed-text")
 
 app = FastAPI(title="Journal RAG")
@@ -28,10 +31,13 @@ class IngestResponse(BaseModel):
 class DraftRequest(BaseModel):
     query: str
     top_k: int = 5
+    title: str | None = None
 
 class DraftResponse(BaseModel):
     context: List[str]
+    sources: List[str]
     draft: str
+    output_file: str
 
 def get_conn():
     conn = psycopg.connect(DATABASE_URL)
@@ -112,6 +118,53 @@ def upsert_chunk(source_file: str, chunk_text_value: str, embedding: List[float]
             )
         conn.commit()
 
+def obsidian_link(source_file: str) -> str:
+    source_path = Path(source_file)
+    try:
+        relative_path = source_path.relative_to(VAULT_DIR)
+    except ValueError:
+        relative_path = source_path.name
+    link_target = str(Path(relative_path).with_suffix(""))
+    return f"[[{link_target}]]"
+
+def safe_title(title: str) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|]+', "-", title)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .-")
+    return cleaned[:80] or "JournalRAG Draft"
+
+def publish_draft(title: str, query: str, draft: str, sources: List[str]) -> str:
+    output_dir = Path(JOURNAL_OUTPUT_DIR)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    generated_at = datetime.now().astimezone()
+    base_name = f"{generated_at:%Y-%m-%d} - {safe_title(title)}"
+    prompt_block = "\n".join(f"  {line}" for line in query.splitlines())
+    related_entries = "\n".join(f"- {source}" for source in sources)
+    content = (
+        "---\n"
+        "status: draft\n"
+        f"generated: {generated_at.isoformat(timespec='seconds')}\n"
+        "generator: JournalRAG\n"
+        "prompt: |-\n"
+        f"{prompt_block}\n"
+        "---\n\n"
+        f"# {title}\n\n"
+        f"{draft.strip()}\n\n"
+        "## Related journal entries\n\n"
+        f"{related_entries or '- No source entries were retrieved.'}\n"
+    )
+
+    counter = 1
+    while True:
+        suffix = "" if counter == 1 else f" ({counter})"
+        output_path = output_dir / f"{base_name}{suffix}.md"
+        try:
+            with output_path.open("x", encoding="utf-8") as output_file:
+                output_file.write(content)
+            return str(output_path)
+        except FileExistsError:
+            counter += 1
+
 @app.on_event("startup")
 def startup():
     init_db()
@@ -146,23 +199,24 @@ async def ingest():
 
 @app.post("/draft", response_model=DraftResponse)
 async def draft(req: DraftRequest):
-    
-    query_embedding = Vector((await embed_texts([req.query]))[0])
+    query_values = (await embed_texts([req.query]))[0]
+    query_embedding = "[" + ",".join(str(value) for value in query_values) + "]"
 
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT chunk_text
+                SELECT source_file, chunk_text
                 FROM journal_chunks
-                ORDER BY embedding <=> %s
+                ORDER BY embedding <=> %s::vector
                 LIMIT %s;
                 """,
                 (query_embedding, req.top_k),
             )
             rows = cur.fetchall()
 
-    context = [r[0] for r in rows]
+    context = [row[1] for row in rows]
+    sources = list(dict.fromkeys(obsidian_link(row[0]) for row in rows))
 
     prompt = (
         "You are helping draft a website post from private journal material.\n"
@@ -170,7 +224,8 @@ async def draft(req: DraftRequest):
         f"Query: {req.query}\n\n"
         "Context:\n"
         + "\n\n---\n\n".join(context)
-        + "\n\nWrite a concise draft."
+        + "\n\nFollow the requested format and length. Do not invent information that is "
+        "not supported by the context."
     )
 
     async with httpx.AsyncClient(timeout=120) as client:
@@ -185,4 +240,13 @@ async def draft(req: DraftRequest):
         resp.raise_for_status()
         data = resp.json()
 
-    return DraftResponse(context=context, draft=data["response"])
+    draft_text = data["response"]
+    title = safe_title(req.title or req.query.splitlines()[0])
+    output_file = publish_draft(title, req.query, draft_text, sources)
+
+    return DraftResponse(
+        context=context,
+        sources=sources,
+        draft=draft_text,
+        output_file=output_file,
+    )
