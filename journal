@@ -118,8 +118,11 @@ def refresh() -> None:
     print("Refreshing the searchable journal index…")
     result = request("/ingest", {})
     print(
-        f"Done: {result.get('files_seen', 0)} Markdown files read, "
-        f"{result.get('chunks_indexed', 0)} chunks indexed."
+        f"Done: {result.get('files_seen', 0)} Markdown files seen; "
+        f"{result.get('files_indexed', 0)} indexed, "
+        f"{result.get('files_unchanged', 0)} unchanged, "
+        f"{result.get('files_deleted', 0)} removed; "
+        f"{result.get('chunks_indexed', 0)} chunks embedded."
     )
 
 
@@ -152,14 +155,14 @@ def write(
 
 def writing_menu() -> None:
     weekly_scope = (
-        "Prioritize journal entries from the last seven days when their dates are "
+        "Prioritise journal entries from the last seven days when their dates are "
         "available. Be transparent if the retrieved notes do not establish a complete week. "
     )
     prompts = {
         "1": (
             "Summary of the week",
             weekly_scope
-            + "Summarize the week. Cover the main events, recurring themes, progress, "
+            + "Summarise the week. Cover the main events, recurring themes, progress, "
             "challenges, and lessons learned. Use clear section headings.",
             10,
         ),

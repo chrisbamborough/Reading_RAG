@@ -22,16 +22,20 @@ The current version supports:
 
 - Scanning an Obsidian journal folder for `.md` files.
 - Splitting journal entries into readable chunks.
+- Extracting YAML front matter, tags, dates, Obsidian links, and folder paths.
+- Re-indexing only new or changed Markdown files.
 - Generating embeddings with Ollama.
 - Storing chunks in PostgreSQL using `pgvector`.
 - Retrieving semantically relevant journal passages.
 - Drafting concise writing from retrieved context using Gemma through Ollama.
 
-Planned future work includes incremental indexing, metadata extraction, tags, dates, Obsidian links, summaries, article outlines, front matter, and publishing exports.
+Generated drafts use Australian English spelling and conventions while preserving direct quotations and source titles.
+
+Planned future work includes weekly and monthly synthesis, theme detection, article planning, generated front matter, publishing exports, and additional research-note sources.
 
 ## Architecture
 
-JournalRAG is organized around four intended layers:
+JournalRAG is organised around four intended layers:
 
 - **Ingestion**: reads Obsidian Markdown and chunks it for indexing.
 - **Retrieval**: searches indexed chunks using embeddings and `pgvector`.
@@ -190,11 +194,16 @@ The response shows how many Markdown files were seen and how many chunks were in
 ```json
 {
   "files_seen": 42,
+  "files_indexed": 3,
+  "files_unchanged": 39,
+  "files_deleted": 1,
   "chunks_indexed": 180
 }
 ```
 
-The current ingestion process scans the whole journal folder each time. Existing chunks are upserted by hash, but changed-file detection and incremental indexing are still planned work.
+The ingestion process reads each Markdown file and compares a content hash with the searchable index. Only new or changed files are sent to Ollama for embedding. Unchanged files are skipped, changed files replace their previous chunks, and chunks for deleted Markdown files are removed from PostgreSQL. These operations only update the database; source Markdown is never changed.
+
+For every indexed file, PostgreSQL also records its YAML front matter, normalized front-matter and inline tags, a date from `date`, `created`, `created_at`, or the filename, outgoing `[[wikilinks]]`, and its folder relative to `JOURNAL_DIR`. YAML front matter is excluded from embedded text. This metadata remains a derived searchable index; Obsidian Markdown is still the source of truth.
 
 ## Draft From Your Journal
 

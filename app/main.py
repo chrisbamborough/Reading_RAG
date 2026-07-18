@@ -1,18 +1,20 @@
 import os
-import glob
 import hashlib
 import re
+from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
-from typing import List
+from typing import Any, Dict, List, Sequence
 import time
-from datetime import datetime
 
 import httpx
 import psycopg
+import yaml
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 from pgvector.psycopg import register_vector
+from psycopg.types.json import Jsonb
 
 LLM_MODEL = os.getenv("LLM_MODEL", "gemma4:latest")
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://ollama:11434")
@@ -26,6 +28,9 @@ app = FastAPI(title="Journal RAG")
 
 class IngestResponse(BaseModel):
     files_seen: int
+    files_indexed: int
+    files_unchanged: int
+    files_deleted: int
     chunks_indexed: int
 
 class DraftRequest(BaseModel):
@@ -38,6 +43,17 @@ class DraftResponse(BaseModel):
     sources: List[str]
     draft: str
     output_file: str
+
+@dataclass(frozen=True)
+class ScannedFile:
+    source_file: str
+    content_hash: str
+    chunks: List[str]
+    metadata: Dict[str, Any]
+    tags: List[str]
+    note_date: date | None
+    obsidian_links: List[str]
+    relative_folder: str
 
 def get_conn():
     conn = psycopg.connect(DATABASE_URL)
@@ -52,6 +68,26 @@ def init_db():
             with get_conn() as conn:
                 with conn.cursor() as cur:
                     cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
+                    cur.execute("""
+                        CREATE TABLE IF NOT EXISTS journal_files (
+                            source_file TEXT PRIMARY KEY,
+                            content_hash TEXT NOT NULL,
+                            metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+                            tags TEXT[] NOT NULL DEFAULT '{}',
+                            note_date DATE,
+                            obsidian_links TEXT[] NOT NULL DEFAULT '{}',
+                            relative_folder TEXT NOT NULL DEFAULT '',
+                            indexed_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                        );
+                    """)
+                    cur.execute("""
+                        ALTER TABLE journal_files
+                            ADD COLUMN IF NOT EXISTS metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+                            ADD COLUMN IF NOT EXISTS tags TEXT[] NOT NULL DEFAULT '{}',
+                            ADD COLUMN IF NOT EXISTS note_date DATE,
+                            ADD COLUMN IF NOT EXISTS obsidian_links TEXT[] NOT NULL DEFAULT '{}',
+                            ADD COLUMN IF NOT EXISTS relative_folder TEXT NOT NULL DEFAULT '';
+                    """)
                     cur.execute("""
                         CREATE TABLE IF NOT EXISTS journal_chunks (
                             id BIGSERIAL PRIMARY KEY,
@@ -91,6 +127,86 @@ def chunk_text(text: str, max_chars: int = 1200) -> List[str]:
         chunks.append(current)
     return chunks
 
+def json_safe(value: Any) -> Any:
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {str(key): json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(item) for item in value]
+    return value
+
+def split_frontmatter(text: str) -> tuple[Dict[str, Any], str]:
+    match = re.match(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", text, re.DOTALL)
+    if not match:
+        return {}, text
+    try:
+        loaded = yaml.safe_load(match.group(1)) or {}
+    except yaml.YAMLError:
+        return {}, text
+    if not isinstance(loaded, dict):
+        return {}, text
+    return loaded, text[match.end():]
+
+def extract_tags(metadata: Dict[str, Any], body: str) -> List[str]:
+    frontmatter_tags = metadata.get("tags", [])
+    if isinstance(frontmatter_tags, str):
+        frontmatter_tags = frontmatter_tags.split(",")
+    if not isinstance(frontmatter_tags, list):
+        frontmatter_tags = []
+    tags = [str(tag).strip().lstrip("#") for tag in frontmatter_tags]
+    tags.extend(re.findall(r"(?<![\w/])#([\w/-]+)", body))
+    return sorted({tag for tag in tags if tag})
+
+def extract_note_date(metadata: Dict[str, Any], file_path: Path) -> date | None:
+    for key in ("date", "created", "created_at"):
+        value = metadata.get(key)
+        if isinstance(value, datetime):
+            return value.date()
+        if isinstance(value, date):
+            return value
+        if isinstance(value, str):
+            try:
+                return date.fromisoformat(value[:10])
+            except ValueError:
+                pass
+    filename_date = re.search(r"(?<!\d)(\d{4}-\d{2}-\d{2})(?!\d)", file_path.stem)
+    if filename_date:
+        try:
+            return date.fromisoformat(filename_date.group(1))
+        except ValueError:
+            pass
+    return None
+
+def extract_obsidian_links(body: str) -> List[str]:
+    links = []
+    for target in re.findall(r"\[\[([^\]]+)\]\]", body):
+        target = target.split("|", 1)[0].split("#", 1)[0].strip()
+        if target:
+            links.append(target)
+    return list(dict.fromkeys(links))
+
+def scan_markdown_files(journal_path: Path) -> List[ScannedFile]:
+    scanned_files = []
+    for file_path in sorted(journal_path.rglob("*.md")):
+        text = file_path.read_text(encoding="utf-8")
+        metadata, body = split_frontmatter(text)
+        content_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        relative_parent = file_path.relative_to(journal_path).parent
+        scanned_files.append(
+            ScannedFile(
+                source_file=str(file_path),
+                content_hash=content_hash,
+                chunks=chunk_text(body),
+                metadata=json_safe(metadata),
+                tags=extract_tags(metadata, body),
+                note_date=extract_note_date(metadata, file_path),
+                obsidian_links=extract_obsidian_links(body),
+                relative_folder="" if relative_parent == Path(".") else str(relative_parent),
+            )
+        )
+    return scanned_files
+
 async def embed_texts(texts: List[str]) -> List[List[float]]:
     async with httpx.AsyncClient(timeout=120) as client:
         resp = await client.post(
@@ -101,21 +217,75 @@ async def embed_texts(texts: List[str]) -> List[List[float]]:
         data = resp.json()
         return data["embeddings"]
 
-def upsert_chunk(source_file: str, chunk_text_value: str, embedding: List[float]):
-    chunk_hash = hashlib.sha256((source_file + "\n" + chunk_text_value).encode("utf-8")).hexdigest()
+def get_indexed_file_hashes() -> Dict[str, str]:
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO journal_chunks (source_file, chunk_hash, chunk_text, embedding)
-                VALUES (%s, %s, %s, %s)
-                ON CONFLICT (chunk_hash) DO UPDATE
-                SET chunk_text = EXCLUDED.chunk_text,
-                    embedding = EXCLUDED.embedding,
-                    created_at = now();
-                """,
-                (source_file, chunk_hash, chunk_text_value, embedding),
-            )
+            cur.execute("SELECT source_file, content_hash FROM journal_files;")
+            return dict(cur.fetchall())
+
+def apply_index_updates(
+    changed_files: Sequence[ScannedFile],
+    embeddings_by_file: Sequence[List[List[float]]],
+    deleted_files: Sequence[str],
+) -> None:
+    if len(changed_files) != len(embeddings_by_file):
+        raise ValueError("Changed-file and embedding result counts do not match")
+
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            for source_file in deleted_files:
+                cur.execute("DELETE FROM journal_chunks WHERE source_file = %s;", (source_file,))
+                cur.execute("DELETE FROM journal_files WHERE source_file = %s;", (source_file,))
+
+            for scanned_file, embeddings in zip(changed_files, embeddings_by_file):
+                if len(scanned_file.chunks) != len(embeddings):
+                    raise ValueError(f"Embedding count mismatch for {scanned_file.source_file}")
+
+                cur.execute(
+                    "DELETE FROM journal_chunks WHERE source_file = %s;",
+                    (scanned_file.source_file,),
+                )
+                for chunk, embedding in zip(scanned_file.chunks, embeddings):
+                    chunk_hash = hashlib.sha256(
+                        (scanned_file.source_file + "\n" + chunk).encode("utf-8")
+                    ).hexdigest()
+                    cur.execute(
+                        """
+                        INSERT INTO journal_chunks
+                            (source_file, chunk_hash, chunk_text, embedding)
+                        VALUES (%s, %s, %s, %s)
+                        ON CONFLICT (chunk_hash) DO UPDATE
+                        SET chunk_text = EXCLUDED.chunk_text,
+                            embedding = EXCLUDED.embedding,
+                            created_at = now();
+                        """,
+                        (scanned_file.source_file, chunk_hash, chunk, embedding),
+                    )
+                cur.execute(
+                    """
+                    INSERT INTO journal_files
+                        (source_file, content_hash, metadata, tags, note_date,
+                         obsidian_links, relative_folder)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (source_file) DO UPDATE
+                    SET content_hash = EXCLUDED.content_hash,
+                        metadata = EXCLUDED.metadata,
+                        tags = EXCLUDED.tags,
+                        note_date = EXCLUDED.note_date,
+                        obsidian_links = EXCLUDED.obsidian_links,
+                        relative_folder = EXCLUDED.relative_folder,
+                        indexed_at = now();
+                    """,
+                    (
+                        scanned_file.source_file,
+                        scanned_file.content_hash,
+                        Jsonb(scanned_file.metadata),
+                        scanned_file.tags,
+                        scanned_file.note_date,
+                        scanned_file.obsidian_links,
+                        scanned_file.relative_folder,
+                    ),
+                )
         conn.commit()
 
 def obsidian_link(source_file: str) -> str:
@@ -131,6 +301,19 @@ def safe_title(title: str) -> str:
     cleaned = re.sub(r'[\\/:*?"<>|]+', "-", title)
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" .-")
     return cleaned[:80] or "JournalRAG Draft"
+
+def build_generation_prompt(query: str, context: Sequence[str]) -> str:
+    return (
+        "You are helping draft a website post from private journal material.\n"
+        "Write in Australian English, using Australian spelling, vocabulary, punctuation, "
+        "and conventions. Preserve the original wording of direct quotations and titles.\n"
+        "Use only the provided context.\n\n"
+        f"Query: {query}\n\n"
+        "Context:\n"
+        + "\n\n---\n\n".join(context)
+        + "\n\nFollow the requested format and length. Do not invent information that is "
+        "not supported by the context."
+    )
 
 def publish_draft(title: str, query: str, draft: str, sources: List[str]) -> str:
     output_dir = Path(JOURNAL_OUTPUT_DIR)
@@ -179,23 +362,31 @@ async def ingest():
     if not journal_path.exists():
         raise HTTPException(status_code=400, detail=f"Journal dir not found: {JOURNAL_DIR}")
 
-    files = sorted(glob.glob(str(journal_path / "**" / "*.md"), recursive=True))
-    chunks_to_store = []
+    scanned_files = scan_markdown_files(journal_path)
+    indexed_hashes = get_indexed_file_hashes()
+    changed_files = [
+        scanned_file
+        for scanned_file in scanned_files
+        if indexed_hashes.get(scanned_file.source_file) != scanned_file.content_hash
+    ]
+    current_paths = {scanned_file.source_file for scanned_file in scanned_files}
+    deleted_files = sorted(set(indexed_hashes) - current_paths)
 
-    for file_path in files:
-        text = Path(file_path).read_text(encoding="utf-8")
-        for chunk in chunk_text(text):
-            chunks_to_store.append((file_path, chunk))
+    embeddings_by_file = []
+    for scanned_file in changed_files:
+        embeddings = await embed_texts(scanned_file.chunks) if scanned_file.chunks else []
+        embeddings_by_file.append(embeddings)
 
-    if not chunks_to_store:
-        return IngestResponse(files_seen=len(files), chunks_indexed=0)
+    apply_index_updates(changed_files, embeddings_by_file, deleted_files)
 
-    embeddings = await embed_texts([chunk for _, chunk in chunks_to_store])
-
-    for (file_path, chunk), embedding in zip(chunks_to_store, embeddings):
-        upsert_chunk(file_path, chunk, embedding)
-
-    return IngestResponse(files_seen=len(files), chunks_indexed=len(chunks_to_store))
+    chunks_indexed = sum(len(scanned_file.chunks) for scanned_file in changed_files)
+    return IngestResponse(
+        files_seen=len(scanned_files),
+        files_indexed=len(changed_files),
+        files_unchanged=len(scanned_files) - len(changed_files),
+        files_deleted=len(deleted_files),
+        chunks_indexed=chunks_indexed,
+    )
 
 @app.post("/draft", response_model=DraftResponse)
 async def draft(req: DraftRequest):
@@ -218,15 +409,7 @@ async def draft(req: DraftRequest):
     context = [row[1] for row in rows]
     sources = list(dict.fromkeys(obsidian_link(row[0]) for row in rows))
 
-    prompt = (
-        "You are helping draft a website post from private journal material.\n"
-        "Use only the provided context.\n\n"
-        f"Query: {req.query}\n\n"
-        "Context:\n"
-        + "\n\n---\n\n".join(context)
-        + "\n\nFollow the requested format and length. Do not invent information that is "
-        "not supported by the context."
-    )
+    prompt = build_generation_prompt(req.query, context)
 
     async with httpx.AsyncClient(timeout=120) as client:
         resp = await client.post(

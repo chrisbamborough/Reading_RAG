@@ -29,13 +29,13 @@ Status: In Progress
 
 ## Objectives
 
-- [ ] Incremental indexing
-- [ ] Detect changed Markdown files
-- [ ] Metadata extraction
-- [ ] Tags
-- [ ] Dates
-- [ ] Links between notes
-- [ ] Folder awareness
+- [x] Incremental indexing
+- [x] Detect changed Markdown files
+- [x] Metadata extraction
+- [x] Tags
+- [x] Dates
+- [x] Links between notes
+- [x] Folder awareness
 
 ---
 
