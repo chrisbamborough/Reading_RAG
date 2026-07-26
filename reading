@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Small, dependency-free launcher for the everyday JournalRAG workflow."""
+"""Small, dependency-free launcher for the everyday ReadingRAG workflow."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from pathlib import Path
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
-BASE_URL = os.getenv("JOURNALRAG_URL", "http://localhost:8000").rstrip("/")
+BASE_URL = os.getenv("READINGRAG_URL", "http://localhost:8000").rstrip("/")
 
 
 def compose(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -84,9 +84,9 @@ def request(path: str, payload: dict[str, object] | None = None) -> dict[str, ob
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
-        fail(f"JournalRAG returned HTTP {exc.code}: {detail}")
+        fail(f"ReadingRAG returned HTTP {exc.code}: {detail}")
     except urllib.error.URLError:
-        fail("JournalRAG is not running. Choose 'Start JournalRAG' first.")
+        fail("ReadingRAG is not running. Choose 'Start ReadingRAG' first.")
 
 
 def is_healthy() -> bool:
@@ -104,18 +104,18 @@ def fail(message: str) -> None:
 
 def start() -> None:
     ensure_docker()
-    print("Starting JournalRAG…")
+    print("Starting ReadingRAG…")
     compose("up", "--build", "--detach")
     for _ in range(30):
         if is_healthy():
-            print("JournalRAG is ready.")
+            print("ReadingRAG is ready.")
             return
         time.sleep(1)
-    fail("The app did not become ready. Run './journal logs' to inspect it.")
+    fail("The app did not become ready. Run './reading logs' to inspect it.")
 
 
 def refresh() -> None:
-    print("Refreshing the searchable journal index…")
+    print("Refreshing the searchable reading-notes index…")
     result = request("/ingest", {})
     print(
         f"Done: {result.get('files_seen', 0)} Markdown files seen; "
@@ -133,7 +133,7 @@ def write(
     title: str | None = None,
 ) -> None:
     if not query:
-        query = input("\nWhat would you like to write or reflect on?\n> ").strip()
+        query = input("\nWhat would you like to explore or create from your reading?\n> ").strip()
     if not query:
         fail("Please enter a writing prompt.")
 
@@ -141,77 +141,69 @@ def write(
     result = request("/draft", {"query": query, "top_k": top_k, "title": title})
 
     if show_context:
-        print("\n--- Retrieved journal context ---")
+        print("\n--- Retrieved reading-note context ---")
         for number, chunk in enumerate(result.get("context", []), start=1):
             print(f"\n[{number}] {chunk}")
 
     print("\n--- Draft ---\n")
     print(result.get("draft", ""))
-    output_file = str(result.get("output_file", "JOURNAL OUTPUT"))
+    output_file = str(result.get("output_file", "READING JOURNAL/READING/OUTPUTS"))
     if output_file.startswith("/output/"):
-        output_file = f"JOURNAL OUTPUT/{output_file.removeprefix('/output/')}"
+        output_file = (
+            "READING JOURNAL/READING/OUTPUTS/"
+            f"{output_file.removeprefix('/output/')}"
+        )
     print(f"\nSaved to Obsidian: {output_file}")
 
 
 def writing_menu() -> None:
-    weekly_scope = (
-        "Prioritise journal entries from the last seven days when their dates are "
-        "available. Be transparent if the retrieved notes do not establish a complete week. "
-    )
     prompts = {
         "1": (
-            "Summary of the week",
-            weekly_scope
-            + "Summarise the week. Cover the main events, recurring themes, progress, "
-            "challenges, and lessons learned. Use clear section headings.",
+            "Synthesise a topic",
+            "Synthesise the strongest ideas in my reading notes about a coherent topic. "
+            "Explain agreements, tensions, and open questions, with clear headings.",
             10,
         ),
         "2": (
-            "Detect key ideas and opportunities",
-            weekly_scope
-            + "Identify the strongest ideas and opportunities in my notes. Separate ideas, "
-            "possible opportunities, and practical next actions. Explain which journal "
-            "observations support each one.",
+            "Extract key ideas and implications",
+            "Identify the strongest ideas in my reading notes and explain their practical "
+            "or intellectual implications. Attribute claims when the notes identify a source.",
             10,
         ),
         "3": (
-            "Create a 500-word website overview",
-            weekly_scope
-            + "Write an approximately 500-word overview of my week for my website. Make it "
-            "reflective, coherent, and suitable for a public audience. Protect private or "
-            "identifying details and do not invent events.",
+            "Create a literature overview",
+            "Write an approximately 500-word literature overview from the retrieved reading "
+            "notes. Compare the sources and identify the most important conclusions.",
             12,
         ),
         "4": (
-            "Find recurring themes and patterns",
-            "Find recurring themes, patterns, and changes in perspective across the retrieved "
-            "journal entries. Support each observation with details from the notes.",
+            "Compare authors or sources",
+            "Compare the authors, books, or sources represented in the retrieved notes. "
+            "Describe where their arguments align or differ without inventing attribution.",
             10,
         ),
         "5": (
-            "Surface unfinished thoughts",
-            "Find promising but unfinished thoughts, open questions, and ideas worth revisiting. "
-            "For each one, suggest a useful next question or small next step.",
+            "Surface questions and knowledge gaps",
+            "Find unanswered questions, contradictions, and gaps across my reading notes. "
+            "For each one, suggest a useful direction for further reading or thinking.",
             10,
         ),
         "6": (
             "Suggest article ideas",
-            "Turn my journal material into five potential article ideas. For each, provide a "
-            "working title, central argument, relevant journal theme, and a short outline.",
+            "Turn my reading notes into five potential article ideas. For each, provide a "
+            "working title, central argument, supporting sources, and a short outline.",
             12,
         ),
         "7": (
-            "Plan the coming week",
-            weekly_scope
-            + "Based on commitments, unfinished work, concerns, and priorities in my notes, "
-            "suggest a realistic plan for the coming week. Clearly distinguish journal evidence "
-            "from your suggestions.",
+            "Create a study guide",
+            "Create a structured study guide from the retrieved reading notes, including key "
+            "concepts, definitions, relationships, review questions, and areas to revisit.",
             10,
         ),
     }
 
     while True:
-        print("\nWrite from my journal")
+        print("\nExplore my reading notes")
         for key, (label, _, _) in prompts.items():
             print(f"  {key}. {label}")
         print("  8. Enter my own prompt")
@@ -224,13 +216,28 @@ def writing_menu() -> None:
         if choice in {"b", "back", "q", "quit"}:
             return
         if choice == "8":
-            write(None, 5, False, "Custom JournalRAG Draft")
+            write(None, 5, False, "Custom ReadingRAG Draft")
             return
         selected = prompts.get(choice)
         if not selected:
             print("\nThat is not a prompt option. Please try again.")
             continue
         title, prompt, top_k = selected
+        if choice == "1":
+            try:
+                topic = input("\nWhat topic would you like to synthesise?\n> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return
+            if not topic:
+                print("\nPlease enter a topic.")
+                continue
+            title = f"Synthesis - {topic}"
+            prompt = (
+                f'Synthesise the strongest ideas in my reading notes about "{topic}". '
+                "Connect relevant ideas across sources. Explain agreements, tensions, "
+                "and open questions, with clear headings and source attribution."
+            )
         write(prompt, top_k, False, title)
         return
 
@@ -242,14 +249,14 @@ def status() -> None:
 
 def menu() -> None:
     actions = {
-        "1": ("Start JournalRAG", start),
-        "2": ("Refresh journal index", refresh),
-        "3": ("Write from my journal", writing_menu),
+        "1": ("Start ReadingRAG", start),
+        "2": ("Refresh reading-notes index", refresh),
+        "3": ("Explore my reading notes", writing_menu),
         "4": ("Check status", status),
-        "5": ("Stop JournalRAG", lambda: compose("down")),
+        "5": ("Stop ReadingRAG", lambda: compose("down")),
     }
     while True:
-        print("\nJournalRAG")
+        print("\nReadingRAG")
         for key, (label, _) in actions.items():
             print(f"  {key}. {label}")
         print("  q. Quit")
@@ -269,19 +276,23 @@ def menu() -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Use JournalRAG without remembering Docker or curl commands."
+        description="Use ReadingRAG without remembering Docker or curl commands."
     )
     subparsers = parser.add_subparsers(dest="command")
     subparsers.add_parser("start", help="start the database and app")
-    subparsers.add_parser("refresh", aliases=["index"], help="refresh the journal index")
+    subparsers.add_parser("refresh", aliases=["index"], help="refresh the reading-notes index")
 
-    write_parser = subparsers.add_parser("write", aliases=["draft"], help="draft from the journal")
+    write_parser = subparsers.add_parser(
+        "write", aliases=["draft"], help="draft from the reading notes"
+    )
     write_parser.add_argument("prompt", nargs="?", help="writing prompt; omit to be asked")
-    write_parser.add_argument("--top-k", type=int, default=5, help="number of journal chunks to use")
+    write_parser.add_argument(
+        "--top-k", type=int, default=5, help="number of reading-note chunks to use"
+    )
     write_parser.add_argument("--show-context", action="store_true", help="print retrieved notes before the draft")
 
     subparsers.add_parser("status", help="show service status")
-    subparsers.add_parser("stop", help="stop JournalRAG")
+    subparsers.add_parser("stop", help="stop ReadingRAG")
     subparsers.add_parser("logs", help="follow service logs")
     return parser.parse_args()
 

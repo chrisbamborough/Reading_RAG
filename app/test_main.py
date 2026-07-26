@@ -69,7 +69,7 @@ class IncrementalIngestionTests(unittest.IsolatedAsyncioTestCase):
             applied = []
 
             with (
-                patch.object(main, "JOURNAL_DIR", str(root)),
+                patch.object(main, "READING_NOTES_DIR", str(root)),
                 patch.object(
                     main,
                     "get_indexed_file_hashes",
@@ -104,7 +104,7 @@ class IncrementalIngestionTests(unittest.IsolatedAsyncioTestCase):
             empty_file.write_text("", encoding="utf-8")
 
             with (
-                patch.object(main, "JOURNAL_DIR", str(root)),
+                patch.object(main, "READING_NOTES_DIR", str(root)),
                 patch.object(main, "get_indexed_file_hashes", return_value={}),
                 patch.object(main, "embed_texts", AsyncMock()) as embed,
                 patch.object(main, "apply_index_updates") as apply_updates,
@@ -119,12 +119,37 @@ class IncrementalIngestionTests(unittest.IsolatedAsyncioTestCase):
 
 class GenerationPromptTests(unittest.TestCase):
     def test_prompt_requires_australian_english(self):
-        prompt = main.build_generation_prompt("Summarise this", ["Journal context"])
+        prompt = main.build_generation_prompt("Summarise this", ["Reading context"])
 
         self.assertIn("Write in Australian English", prompt)
         self.assertIn("Australian spelling", prompt)
         self.assertIn("Preserve the original wording", prompt)
-        self.assertIn("Journal context", prompt)
+        self.assertIn("Reading context", prompt)
+        self.assertIn("author's claims", prompt)
+
+
+class PublishingTests(unittest.TestCase):
+    def test_publish_writes_reading_output_without_overwriting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(main, "READING_OUTPUT_DIR", directory):
+                first = main.publish_draft(
+                    "Attention / Memory",
+                    "Compare these ideas",
+                    "A supported synthesis.",
+                    ["[[READING JOURNAL/READING_NOTES/Book One]]"],
+                )
+                second = main.publish_draft(
+                    "Attention / Memory",
+                    "Compare these ideas",
+                    "A second synthesis.",
+                    ["[[READING JOURNAL/READING_NOTES/Book One]]"],
+                )
+
+            first_content = Path(first).read_text(encoding="utf-8")
+            self.assertNotEqual(first, second)
+            self.assertIn("generator: ReadingRAG", first_content)
+            self.assertIn("## Related reading notes", first_content)
+            self.assertIn("[[READING JOURNAL/READING_NOTES/Book One]]", first_content)
 
 
 if __name__ == "__main__":

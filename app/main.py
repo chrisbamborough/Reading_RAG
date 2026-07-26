@@ -18,13 +18,17 @@ from psycopg.types.json import Jsonb
 
 LLM_MODEL = os.getenv("LLM_MODEL", "gemma4:latest")
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://ollama:11434")
-DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://journal:journal@postgres:5432/journal")
-JOURNAL_DIR = os.getenv("JOURNAL_DIR", "/journal")
+DATABASE_URL = os.getenv(
+    "DATABASE_URL", "postgresql://readingrag:readingrag@postgres:5432/readingrag"
+)
+READING_NOTES_DIR = os.getenv(
+    "READING_NOTES_DIR", "/vault/READING JOURNAL/READING_NOTES"
+)
 VAULT_DIR = os.getenv("VAULT_DIR", "/vault")
-JOURNAL_OUTPUT_DIR = os.getenv("JOURNAL_OUTPUT_DIR", "/output")
+READING_OUTPUT_DIR = os.getenv("READING_OUTPUT_DIR", "/output")
 EMBED_MODEL = os.getenv("EMBED_MODEL", "nomic-embed-text")
 
-app = FastAPI(title="Journal RAG")
+app = FastAPI(title="ReadingRAG")
 
 class IngestResponse(BaseModel):
     files_seen: int
@@ -65,11 +69,14 @@ def init_db():
 
     for attempt in range(20):
         try:
-            with get_conn() as conn:
+            with psycopg.connect(DATABASE_URL) as conn:
                 with conn.cursor() as cur:
                     cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
+                conn.commit()
+                register_vector(conn)
+                with conn.cursor() as cur:
                     cur.execute("""
-                        CREATE TABLE IF NOT EXISTS journal_files (
+                        CREATE TABLE IF NOT EXISTS reading_files (
                             source_file TEXT PRIMARY KEY,
                             content_hash TEXT NOT NULL,
                             metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
@@ -81,7 +88,7 @@ def init_db():
                         );
                     """)
                     cur.execute("""
-                        ALTER TABLE journal_files
+                        ALTER TABLE reading_files
                             ADD COLUMN IF NOT EXISTS metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
                             ADD COLUMN IF NOT EXISTS tags TEXT[] NOT NULL DEFAULT '{}',
                             ADD COLUMN IF NOT EXISTS note_date DATE,
@@ -89,7 +96,7 @@ def init_db():
                             ADD COLUMN IF NOT EXISTS relative_folder TEXT NOT NULL DEFAULT '';
                     """)
                     cur.execute("""
-                        CREATE TABLE IF NOT EXISTS journal_chunks (
+                        CREATE TABLE IF NOT EXISTS reading_chunks (
                             id BIGSERIAL PRIMARY KEY,
                             source_file TEXT NOT NULL,
                             chunk_hash TEXT NOT NULL UNIQUE,
@@ -186,13 +193,13 @@ def extract_obsidian_links(body: str) -> List[str]:
             links.append(target)
     return list(dict.fromkeys(links))
 
-def scan_markdown_files(journal_path: Path) -> List[ScannedFile]:
+def scan_markdown_files(notes_path: Path) -> List[ScannedFile]:
     scanned_files = []
-    for file_path in sorted(journal_path.rglob("*.md")):
+    for file_path in sorted(notes_path.rglob("*.md")):
         text = file_path.read_text(encoding="utf-8")
         metadata, body = split_frontmatter(text)
         content_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
-        relative_parent = file_path.relative_to(journal_path).parent
+        relative_parent = file_path.relative_to(notes_path).parent
         scanned_files.append(
             ScannedFile(
                 source_file=str(file_path),
@@ -220,7 +227,7 @@ async def embed_texts(texts: List[str]) -> List[List[float]]:
 def get_indexed_file_hashes() -> Dict[str, str]:
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT source_file, content_hash FROM journal_files;")
+            cur.execute("SELECT source_file, content_hash FROM reading_files;")
             return dict(cur.fetchall())
 
 def apply_index_updates(
@@ -234,15 +241,15 @@ def apply_index_updates(
     with get_conn() as conn:
         with conn.cursor() as cur:
             for source_file in deleted_files:
-                cur.execute("DELETE FROM journal_chunks WHERE source_file = %s;", (source_file,))
-                cur.execute("DELETE FROM journal_files WHERE source_file = %s;", (source_file,))
+                cur.execute("DELETE FROM reading_chunks WHERE source_file = %s;", (source_file,))
+                cur.execute("DELETE FROM reading_files WHERE source_file = %s;", (source_file,))
 
             for scanned_file, embeddings in zip(changed_files, embeddings_by_file):
                 if len(scanned_file.chunks) != len(embeddings):
                     raise ValueError(f"Embedding count mismatch for {scanned_file.source_file}")
 
                 cur.execute(
-                    "DELETE FROM journal_chunks WHERE source_file = %s;",
+                    "DELETE FROM reading_chunks WHERE source_file = %s;",
                     (scanned_file.source_file,),
                 )
                 for chunk, embedding in zip(scanned_file.chunks, embeddings):
@@ -251,7 +258,7 @@ def apply_index_updates(
                     ).hexdigest()
                     cur.execute(
                         """
-                        INSERT INTO journal_chunks
+                        INSERT INTO reading_chunks
                             (source_file, chunk_hash, chunk_text, embedding)
                         VALUES (%s, %s, %s, %s)
                         ON CONFLICT (chunk_hash) DO UPDATE
@@ -263,7 +270,7 @@ def apply_index_updates(
                     )
                 cur.execute(
                     """
-                    INSERT INTO journal_files
+                    INSERT INTO reading_files
                         (source_file, content_hash, metadata, tags, note_date,
                          obsidian_links, relative_folder)
                     VALUES (%s, %s, %s, %s, %s, %s, %s)
@@ -300,14 +307,16 @@ def obsidian_link(source_file: str) -> str:
 def safe_title(title: str) -> str:
     cleaned = re.sub(r'[\\/:*?"<>|]+', "-", title)
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" .-")
-    return cleaned[:80] or "JournalRAG Draft"
+    return cleaned[:80] or "ReadingRAG Draft"
 
 def build_generation_prompt(query: str, context: Sequence[str]) -> str:
     return (
-        "You are helping draft a website post from private journal material.\n"
+        "You are a reading and research assistant drafting from the user's private "
+        "Obsidian reading notes.\n"
         "Write in Australian English, using Australian spelling, vocabulary, punctuation, "
         "and conventions. Preserve the original wording of direct quotations and titles.\n"
-        "Use only the provided context.\n\n"
+        "Use only the provided context. Distinguish an author's claims from the user's "
+        "own observations, and retain book, article, and author attribution when present.\n\n"
         f"Query: {query}\n\n"
         "Context:\n"
         + "\n\n---\n\n".join(context)
@@ -316,7 +325,7 @@ def build_generation_prompt(query: str, context: Sequence[str]) -> str:
     )
 
 def publish_draft(title: str, query: str, draft: str, sources: List[str]) -> str:
-    output_dir = Path(JOURNAL_OUTPUT_DIR)
+    output_dir = Path(READING_OUTPUT_DIR)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     generated_at = datetime.now().astimezone()
@@ -327,13 +336,13 @@ def publish_draft(title: str, query: str, draft: str, sources: List[str]) -> str
         "---\n"
         "status: draft\n"
         f"generated: {generated_at.isoformat(timespec='seconds')}\n"
-        "generator: JournalRAG\n"
+        "generator: ReadingRAG\n"
         "prompt: |-\n"
         f"{prompt_block}\n"
         "---\n\n"
         f"# {title}\n\n"
         f"{draft.strip()}\n\n"
-        "## Related journal entries\n\n"
+        "## Related reading notes\n\n"
         f"{related_entries or '- No source entries were retrieved.'}\n"
     )
 
@@ -358,11 +367,14 @@ def health():
 
 @app.post("/ingest", response_model=IngestResponse)
 async def ingest():
-    journal_path = Path(JOURNAL_DIR)
-    if not journal_path.exists():
-        raise HTTPException(status_code=400, detail=f"Journal dir not found: {JOURNAL_DIR}")
+    notes_path = Path(READING_NOTES_DIR)
+    if not notes_path.exists():
+        raise HTTPException(
+            status_code=400,
+            detail=f"Reading notes directory not found: {READING_NOTES_DIR}",
+        )
 
-    scanned_files = scan_markdown_files(journal_path)
+    scanned_files = scan_markdown_files(notes_path)
     indexed_hashes = get_indexed_file_hashes()
     changed_files = [
         scanned_file
@@ -398,7 +410,7 @@ async def draft(req: DraftRequest):
             cur.execute(
                 """
                 SELECT source_file, chunk_text
-                FROM journal_chunks
+                FROM reading_chunks
                 ORDER BY embedding <=> %s::vector
                 LIMIT %s;
                 """,

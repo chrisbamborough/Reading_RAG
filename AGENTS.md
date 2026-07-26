@@ -2,16 +2,17 @@
 
 ## Project Goal
 
-JournalRAG is a local-first personal knowledge and writing system.
+ReadingRAG is a local-first reading knowledge and writing system.
 
-Its purpose is to transform journals, research notes, and long-term thinking into articles, essays, and reflections using retrieval-augmented generation (RAG).
+Its purpose is to transform Obsidian reading notes into synthesis, study material, articles, essays, and reflections using retrieval-augmented generation (RAG).
 
 This is not a chatbot project.
 
 ## Core Principles
 
 - Obsidian Markdown is the source of truth.
-- Never modify the original Markdown files.
+- Never modify the original Markdown files in `READING JOURNAL/READING_NOTES`.
+- Save generated Markdown only in `READING JOURNAL/READING/OUTPUTS`.
 - Use PostgreSQL + pgvector only as a searchable index.
 - Use Ollama locally for embeddings and generation.
 - Use Gemma 4 for text generation.

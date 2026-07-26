@@ -1,10 +1,12 @@
+name: readingrag
+
 services:
   postgres:
     image: pgvector/pgvector:0.8.5-pg18-trixie
     environment:
-      POSTGRES_DB: journal
-      POSTGRES_USER: journal
-      POSTGRES_PASSWORD: journal
+      POSTGRES_DB: readingrag
+      POSTGRES_USER: readingrag
+      POSTGRES_PASSWORD: readingrag
     ports:
       - "5432:5432"
     volumes:
@@ -14,10 +16,11 @@ services:
     build: ./app
     environment:
       OLLAMA_BASE_URL: http://host.docker.internal:11434
-      DATABASE_URL: postgresql://journal:journal@postgres:5432/journal
-      JOURNAL_DIR: /vault/JOURNAL
+      DATABASE_URL: postgresql://readingrag:readingrag@postgres:5432/readingrag
+      READING_NOTES_DIR: /vault/READING JOURNAL/READING_NOTES
       VAULT_DIR: /vault
-      JOURNAL_OUTPUT_DIR: /output
+      READING_OUTPUT_DIR: /output
+      EMBED_MODEL: nomic-embed-text
       LLM_MODEL: gemma4:latest
     depends_on:
       - postgres
@@ -26,7 +29,7 @@ services:
     volumes:
       - ./app:/app
       - "/Users/smthspce/Library/Mobile Documents/iCloud~md~obsidian/Documents/2026 Vault:/vault:ro"
-      - "${JOURNAL_OUTPUT_PATH:-/Users/smthspce/Library/Mobile Documents/iCloud~md~obsidian/Documents/2026 Vault/JOURNAL OUTPUT}:/output"
+      - "${READING_OUTPUT_PATH:-/Users/smthspce/Library/Mobile Documents/iCloud~md~obsidian/Documents/2026 Vault/READING JOURNAL/READING/OUTPUTS}:/output"
 
 volumes:
   pgdata:
