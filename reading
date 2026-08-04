@@ -17,6 +17,53 @@ from pathlib import Path
 
 PROJECT_DIR = Path(__file__).resolve().parent
 BASE_URL = os.getenv("READINGRAG_URL", "http://localhost:8000").rstrip("/")
+ENV_FILE = PROJECT_DIR / ".env"
+
+
+def local_configured() -> bool:
+    if not ENV_FILE.exists():
+        return False
+    return any(
+        line.strip().startswith("VAULT_PATH=") and line.split("=", 1)[1].strip()
+        for line in ENV_FILE.read_text(encoding="utf-8").splitlines()
+    )
+
+
+def ensure_local_config() -> None:
+    """Guide first-time users through machine-specific Docker settings."""
+    if local_configured():
+        return
+
+    print("\nWelcome to ReadingRAG. Let’s configure this computer first.")
+    print("Your settings will be saved in the local .env file, which is ignored by Git.")
+    while True:
+        try:
+            vault_path = input(
+                "\nAbsolute path to your Obsidian vault\n> "
+            ).strip().strip('"')
+        except (EOFError, KeyboardInterrupt):
+            print()
+            fail("Setup cancelled. Run './reading' again when you are ready.")
+        vault = Path(vault_path).expanduser()
+        if not vault.is_dir():
+            print("That directory does not exist. Please enter the vault folder itself.")
+            continue
+        notes = vault / "READING JOURNAL" / "READING_NOTES"
+        outputs = vault / "READING JOURNAL" / "READING" / "OUTPUTS"
+        if not notes.is_dir():
+            print(f"Missing directory: {notes}")
+            print("Create the expected Obsidian folders first, then try again.")
+            continue
+        outputs.mkdir(parents=True, exist_ok=True)
+        ENV_FILE.write_text(
+            "# Local ReadingRAG settings; do not commit this file.\n"
+            f"VAULT_PATH={vault}\n",
+            encoding="utf-8",
+        )
+        print(f"Saved local configuration to {ENV_FILE}.")
+        print("If Docker reports a mount permission error, add the vault’s parent "
+              "folder in Docker Desktop → Settings → Resources → File Sharing.")
+        return
 
 
 def compose(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -131,6 +178,7 @@ def write(
     top_k: int,
     show_context: bool,
     title: str | None = None,
+    tag: str | None = None,
 ) -> None:
     if not query:
         query = input("\nWhat would you like to explore or create from your reading?\n> ").strip()
@@ -138,7 +186,10 @@ def write(
         fail("Please enter a writing prompt.")
 
     print("\nFinding relevant notes and drafting…")
-    result = request("/draft", {"query": query, "top_k": top_k, "title": title})
+    result = request(
+        "/draft",
+        {"query": query, "top_k": top_k, "title": title, "tag": tag},
+    )
 
     if show_context:
         print("\n--- Retrieved reading-note context ---")
@@ -207,6 +258,7 @@ def writing_menu() -> None:
         for key, (label, _, _) in prompts.items():
             print(f"  {key}. {label}")
         print("  8. Enter my own prompt")
+        print("  9. Explore notes with a tag")
         print("  b. Back to main menu")
         try:
             choice = input("\nChoose a prompt: ").strip().lower()
@@ -217,6 +269,25 @@ def writing_menu() -> None:
             return
         if choice == "8":
             write(None, 5, False, "Custom ReadingRAG Draft")
+            return
+        if choice == "9":
+            try:
+                tag = input(
+                    "\nTag to explore (for example, philosophy):\n> "
+                ).strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return
+            if not tag.strip():
+                print("\nPlease enter a tag.")
+                continue
+            write(
+                None,
+                5,
+                False,
+                f"Tag Synthesis - {tag.lstrip('#')}",
+                tag=tag,
+            )
             return
         selected = prompts.get(choice)
         if not selected:
@@ -290,6 +361,10 @@ def parse_args() -> argparse.Namespace:
         "--top-k", type=int, default=5, help="number of reading-note chunks to use"
     )
     write_parser.add_argument("--show-context", action="store_true", help="print retrieved notes before the draft")
+    write_parser.add_argument(
+        "--tag",
+        help="limit retrieval to notes carrying this tag",
+    )
 
     subparsers.add_parser("status", help="show service status")
     subparsers.add_parser("stop", help="stop ReadingRAG")
@@ -298,6 +373,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    ensure_local_config()
     args = parse_args()
     if args.command is None:
         menu()
@@ -306,7 +382,7 @@ def main() -> None:
     elif args.command in {"refresh", "index"}:
         refresh()
     elif args.command in {"write", "draft"}:
-        write(args.prompt, args.top_k, args.show_context)
+        write(args.prompt, args.top_k, args.show_context, tag=args.tag)
     elif args.command == "status":
         status()
     elif args.command == "stop":

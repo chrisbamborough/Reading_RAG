@@ -126,6 +126,9 @@ class GenerationPromptTests(unittest.TestCase):
         self.assertIn("Preserve the original wording", prompt)
         self.assertIn("Reading context", prompt)
         self.assertIn("author's claims", prompt)
+        self.assertIn("page number", prompt)
+        self.assertIn("source note", prompt)
+        self.assertIn("every source", prompt)
 
 
 class PublishingTests(unittest.TestCase):

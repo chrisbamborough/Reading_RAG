@@ -41,6 +41,7 @@ class DraftRequest(BaseModel):
     query: str
     top_k: int = 5
     title: str | None = None
+    tag: str | None = None
 
 class DraftResponse(BaseModel):
     context: List[str]
@@ -220,9 +221,20 @@ async def embed_texts(texts: List[str]) -> List[List[float]]:
             f"{OLLAMA_BASE_URL}/api/embed",
             json={"model": EMBED_MODEL, "input": texts},
         )
+        if resp.status_code == 404:
+            # Older Ollama versions expose /api/embeddings and accept one
+            # prompt at a time. Keep this fallback for machines not yet updated.
+            embeddings = []
+            for text in texts:
+                legacy_resp = await client.post(
+                    f"{OLLAMA_BASE_URL}/api/embeddings",
+                    json={"model": EMBED_MODEL, "prompt": text},
+                )
+                legacy_resp.raise_for_status()
+                embeddings.append(legacy_resp.json()["embedding"])
+            return embeddings
         resp.raise_for_status()
-        data = resp.json()
-        return data["embeddings"]
+        return resp.json()["embeddings"]
 
 def get_indexed_file_hashes() -> Dict[str, str]:
     with get_conn() as conn:
@@ -315,8 +327,15 @@ def build_generation_prompt(query: str, context: Sequence[str]) -> str:
         "Obsidian reading notes.\n"
         "Write in Australian English, using Australian spelling, vocabulary, punctuation, "
         "and conventions. Preserve the original wording of direct quotations and titles.\n"
-        "Use only the provided context. Distinguish an author's claims from the user's "
+        "Use every source represented in the provided context. Compare and synthesise "
+        "the sources rather than relying mainly on the first or most prominent one. "
+        "Distinguish an author's claims from the user's "
         "own observations, and retain book, article, and author attribution when present.\n\n"
+        "For citations, use the source label attached to each context item. Cite the "
+        "Obsidian note reference and page number together when a page number is available, "
+        "for example: ([[READING JOURNAL/READING_NOTES/Books/Example]], p. 42). "
+        "Do not cite a page number without also naming its source note. If no page number "
+        "is available, cite the Obsidian note reference alone.\n\n"
         f"Query: {query}\n\n"
         "Context:\n"
         + "\n\n---\n\n".join(context)
@@ -407,19 +426,50 @@ async def draft(req: DraftRequest):
 
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT source_file, chunk_text
-                FROM reading_chunks
-                ORDER BY embedding <=> %s::vector
-                LIMIT %s;
-                """,
-                (query_embedding, req.top_k),
-            )
+            if req.tag:
+                tag = req.tag.strip().lstrip("#")
+                cur.execute(
+                    """
+                    SELECT c.source_file, c.chunk_text
+                    FROM reading_chunks AS c
+                    JOIN reading_files AS f ON f.source_file = c.source_file
+                    WHERE %s = ANY(f.tags)
+                    ORDER BY c.embedding <=> %s::vector
+                    """,
+                    (tag, query_embedding),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT source_file, chunk_text
+                    FROM reading_chunks
+                    ORDER BY embedding <=> %s::vector
+                    """,
+                    (query_embedding,),
+                )
             rows = cur.fetchall()
 
-    context = [row[1] for row in rows]
+    # First include the strongest passage from every source, then add the
+    # globally strongest remaining passages up to the requested top_k total.
+    selected_rows = []
+    selected_sources = set()
+    for row in rows:
+        if row[0] not in selected_sources:
+            selected_rows.append(row)
+            selected_sources.add(row[0])
+    for row in rows:
+        if len(selected_rows) >= max(req.top_k, len(selected_sources)):
+            break
+        if row not in selected_rows:
+            selected_rows.append(row)
+
+    rows = selected_rows
     sources = list(dict.fromkeys(obsidian_link(row[0]) for row in rows))
+    context = [
+        f"Source note: {obsidian_link(source_file)}\n"
+        f"Passage:\n{chunk_text}"
+        for source_file, chunk_text in rows
+    ]
 
     prompt = build_generation_prompt(req.query, context)
 

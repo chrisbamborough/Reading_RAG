@@ -38,7 +38,7 @@ for deleted notes. These changes affect PostgreSQL only.
 
 - Docker Desktop or another Docker Compose environment
 - Ollama running on the host
-- An Obsidian vault at the configured host path
+- An Obsidian vault at a configured host path
 - `nomic-embed-text` and `gemma4:latest` installed in Ollama
 
 Install the models:
@@ -48,13 +48,28 @@ ollama pull nomic-embed-text
 ollama pull gemma4:latest
 ```
 
+ReadingRAG supports both the current Ollama `/api/embed` endpoint and the
+legacy `/api/embeddings` endpoint. Updating Ollama on both computers is still
+recommended.
+
 ## Obsidian paths
 
-The supplied Compose configuration assumes the vault is:
+Configure the vault path separately on each computer. Copy the example file:
+
+```bash
+cp .env.example .env
+```
+
+Then edit `.env` and set `VAULT_PATH` to the absolute path of the vault on that
+computer, for example:
 
 ```text
-/Users/smthspce/Library/Mobile Documents/iCloud~md~obsidian/Documents/2026 Vault
+/Users/your-username/Library/Mobile Documents/iCloud~md~obsidian/Documents/2026 Vault
 ```
+
+Alternatively, run `./reading` without creating `.env` first. The launcher will
+ask for the vault path, check that `READING JOURNAL/READING_NOTES` exists, and
+create the local configuration automatically.
 
 Within that vault, create these directories if they do not already exist:
 
@@ -68,16 +83,18 @@ READING JOURNAL/
 The full vault is mounted read-only at `/vault`. Only the output directory gets
 a separate writable mount at `/output`.
 
-To use another output directory without editing Compose:
+Docker Desktop must be allowed to access the vault's parent directory. In
+Docker Desktop, open Settings → Resources → File Sharing and add the relevant
+parent directory (usually `/Users`). If macOS asks for permission to access
+the iCloud Drive folder, allow it and restart Docker Desktop if necessary.
+
+To use another output directory without editing Compose, add this to `.env`:
 
 ```bash
-export READING_OUTPUT_PATH="/absolute/path/to/READING JOURNAL/READING/OUTPUTS"
-./reading start
+READING_OUTPUT_PATH=/absolute/path/to/READING JOURNAL/READING/OUTPUTS
 ```
 
-To use a different vault, edit both host paths under `app.volumes` in
-`docker-compose.yml`. Keep the `/vault:ro` and `/output` container destinations
-unchanged.
+Keep the `/vault:ro` and `/output` container destinations unchanged.
 
 ## Everyday workflow
 
@@ -115,6 +132,16 @@ Show retrieved context alongside a draft:
   "Synthesise the main disagreements in my notes about learning"
 ```
 
+Limit retrieval to notes carrying a tag:
+
+```bash
+./reading write --tag philosophy \
+  "Compare the arguments in these notes"
+```
+
+The tag can come from YAML front matter or an inline Obsidian tag such as
+`#philosophy`. Without `--tag`, ReadingRAG searches the entire indexed vault.
+
 ## Docker and API usage
 
 Start the services directly:
@@ -151,7 +178,8 @@ The response contains the retrieved `context`, Obsidian `sources`, generated
 |---|---|---|
 | `READING_NOTES_DIR` | `/vault/READING JOURNAL/READING_NOTES` | Source directory inside the app container |
 | `READING_OUTPUT_DIR` | `/output` | Writable output inside the app container |
-| `READING_OUTPUT_PATH` | Vault path shown above | Output path on the host |
+| `VAULT_PATH` | Required in `.env` | Obsidian vault path on the host |
+| `READING_OUTPUT_PATH` | `${VAULT_PATH}/READING JOURNAL/READING/OUTPUTS` | Output path on the host |
 | `READINGRAG_URL` | `http://localhost:8000` | URL used by the launcher |
 | `OLLAMA_BASE_URL` | `http://host.docker.internal:11434` | Ollama endpoint |
 | `EMBED_MODEL` | `nomic-embed-text` | Embedding model |

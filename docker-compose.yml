@@ -28,8 +28,10 @@ services:
       - "8000:8000"
     volumes:
       - ./app:/app
-      - "/Users/smthspce/Library/Mobile Documents/iCloud~md~obsidian/Documents/2026 Vault:/vault:ro"
-      - "${READING_OUTPUT_PATH:-/Users/smthspce/Library/Mobile Documents/iCloud~md~obsidian/Documents/2026 Vault/READING JOURNAL/READING/OUTPUTS}:/output"
+      # Set VAULT_PATH in .env separately on each computer. Docker Desktop
+      # must also be allowed to share the parent directory of this path.
+      - "${VAULT_PATH:?Set VAULT_PATH in .env}:/vault:ro"
+      - "${READING_OUTPUT_PATH:-${VAULT_PATH}/READING JOURNAL/READING/OUTPUTS}:/output"
 
 volumes:
   pgdata:
